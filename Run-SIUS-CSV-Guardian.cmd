@@ -1,9 +1,4 @@
 @echo off
-setlocal
-rem Extra options are passed through, e.g.  Run-SIUS-CSV-Guardian.cmd -ExcludePlayerZero
-PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0SIUS-CSV-Guardian.ps1" %*
-set "exitCode=%ERRORLEVEL%"
-if not "%exitCode%"=="0" echo Review the report before uploading to SPConnector.
-echo The repaired copy is in the "Upload" folder next to the selected file. The original is not changed.
-pause
-exit /b %exitCode%
+rem Opens the SIUS CSV Guardian window. Options are passed to it, e.g.  Run-SIUS-CSV-Guardian.cmd -ExcludePlayerZero
+rem For unattended or scripted use, run SIUS-CSV-Guardian.ps1 directly (see README.md).
+start "" PowerShell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0SIUS-CSV-Guardian-GUI.ps1" %*

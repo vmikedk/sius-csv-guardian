@@ -38,7 +38,7 @@ jobs:
           $name = "SIUS-CSV-Guardian-$env:VERSION"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item SIUS-CSV-Guardian.ps1, Run-SIUS-CSV-Guardian.cmd, Run-SIUS-CSV-Guardian-ExcludePlayerZero.cmd, README.md, CHANGELOG.md, LICENSE, VERSION -Destination $stage
+          Copy-Item SIUS-CSV-Guardian.ps1, SIUS-CSV-Guardian-GUI.ps1, Run-SIUS-CSV-Guardian.cmd, Run-SIUS-CSV-Guardian-ExcludePlayerZero.cmd, README.md, CHANGELOG.md, LICENSE, VERSION -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "$name.zip"
           "ZIP=$name.zip" | Out-File $env:GITHUB_ENV -Append
 

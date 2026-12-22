@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.1.0
+
+- New window (`SIUS-CSV-Guardian-GUI.ps1`), opened by both `.cmd` files with no console window. It has a file chooser that remembers the last folder, a shooter-0 checkbox, separate Check (dry run) and Repair buttons, a coloured status line, a list of the rows that need attention, and buttons that open the upload copy and the report.
+- The window only shows results; the repair is still done by `SIUS-CSV-Guardian.ps1`, run in the background.
+- New `-ResultPath` option: writes the result, including the reason when a run stops, as JSON.
+- `.gitattributes` keeps `.cmd` files with Windows line endings.
+
 ## 4.0.0
 
 Breaking changes: the report and excluded rows move to a `Guardian` folder, the excluded-rows file is renamed, and a file with no data rows now gives exit code 2.

@@ -8,6 +8,7 @@
 - `-InPlace` refuses to replace the source if it changed after it was read, so rows SIUS added meanwhile are not lost; excluded rows are saved before the source is replaced; a locked file gives a clear message.
 - In copy mode, a source that changed while it was being read gives a warning.
 - Fixed: replacing an existing file failed (`File.Replace` got an empty string instead of null), which broke `-InPlace` and every repeated run on the same file.
+- Tests start each case from an empty TestDrive (Pester only cleans it per Context, so earlier tests leaked files into later ones).
 - Windows CI runs the tests on Windows PowerShell 5.1 and PowerShell 7.
 
 ## 3.0.0

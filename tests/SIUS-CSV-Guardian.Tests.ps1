@@ -26,6 +26,8 @@ BeforeAll {
 
 Describe 'SIUS CSV Guardian' {
     BeforeEach {
+        # Pester cleans TestDrive per Describe/Context, not per It: start every test from an empty folder.
+        Get-ChildItem -LiteralPath $TestDrive -Force | Remove-Item -Recurse -Force
         $case = Join-Path $TestDrive 'input.csv'
         $upload = Join-Path $TestDrive 'Upload'
         $guardian = Join-Path $TestDrive 'Guardian'

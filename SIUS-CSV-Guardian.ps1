@@ -9,6 +9,9 @@ param(
     [string]$OutputDir,
     # Legacy behaviour: modify the source file itself (a backup is made first).
     [switch]$InPlace,
+    # Folder for the report and the excluded shooter-0 rows. Default: a "Guardian" folder next to the
+    # source file. Kept apart from the Upload folder so that only the repaired copy is there.
+    [string]$LogDir,
     # 1-based column holding the shooter number when the file has no PlayerNumber header.
     [ValidateRange(1,1000)]
     [int]$PlayerColumn = 1,
@@ -22,6 +25,21 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# Keep in step with the VERSION file (a test checks this).
+$GuardianVersion = '4.0.0'
+
+# Double-clicked users see no console error, so show any error that stops the script in a dialog too.
+# 'break' then lets the error end the script as before, with a nonzero exit code.
+trap {
+    if (-not $NoGui) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $text = "SIUS CSV Guardian $GuardianVersion stopped with an error:`r`n`r`n$($_.Exception.Message)`r`n`r`nDo not upload anything from this run. Fix the problem and run again."
+            [void][Windows.Forms.MessageBox]::Show($text,'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)
+        } catch { }
+    }
+    break
+}
 
 function Get-CsvFields {
     param([string]$Line)
@@ -77,6 +95,26 @@ function Read-BytesShared {
     }
 }
 
+# Size and last-write time, to notice SIUS writing to the file while Guardian is running.
+function Get-FileStamp {
+    param([string]$FilePath)
+    # The length comes from an open handle: on NTFS the directory entry of a file that another
+    # program has open can show an old size.
+    $stream = New-Object IO.FileStream($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $length = $stream.Length } finally { $stream.Dispose() }
+    return "$length|$([IO.File]::GetLastWriteTimeUtc($FilePath).Ticks)"
+}
+
+# Test hook only: when SIUS_GUARDIAN_TEST_PAUSE is set, signal "<value>.ready" and wait for "<value>.go",
+# so a test can change the source file at this exact point. Does nothing in normal use.
+function Wait-TestPause {
+    $signal = $env:SIUS_GUARDIAN_TEST_PAUSE
+    if (-not $signal) { return }
+    [IO.File]::WriteAllText("$signal.ready", '')
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-Path -LiteralPath "$signal.go") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+}
+
 # Decodes strictly. A file that is not valid UTF-8 (and has no BOM) is decoded as Latin-1,
 # which round-trips every byte exactly, so characters such as aeo/AEO in Windows-1252 are never replaced.
 function Read-TextPreservingEncoding {
@@ -115,7 +153,8 @@ function Write-TextAtomically {
         if ($Bom.Length) { [Array]::Copy($Bom,0,$all,0,$Bom.Length) }
         [Array]::Copy($body,0,$all,$Bom.Length,$body.Length)
         [IO.File]::WriteAllBytes($temp,$all)
-        if (Test-Path -LiteralPath $FilePath) { [IO.File]::Replace($temp,$FilePath,$null) }
+        # [NullString]::Value, not $null: PowerShell passes $null to a string parameter as '', which Replace rejects.
+        if (Test-Path -LiteralPath $FilePath) { [IO.File]::Replace($temp,$FilePath,[NullString]::Value) }
         else { [IO.File]::Move($temp,$FilePath) }
     } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
@@ -151,13 +190,37 @@ if ($InPlace) {
     }
     $outputPath = Join-Path $outputFolder ([IO.Path]::GetFileName($Path))
 }
-$skippedPath = Join-Path $outputFolder "$baseName.skipped.csv"
+if (-not $LogDir) { $LogDir = Join-Path $sourceDir 'Guardian' }
+$logFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogDir)
+if (-not $InPlace -and $logFolder.TrimEnd('\','/') -ieq $outputFolder.TrimEnd('\','/')) {
+    throw 'LogDir must be a different folder than OutputDir, so that only the repaired copy is in the upload folder.'
+}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+# Timestamped, so a file from an earlier run is never mistaken for this run's result.
+$skippedPath = Join-Path $logFolder "$baseName.skipped-$stamp.csv"
 
+$stampBeforeRead = Get-FileStamp $Path
 $source = Read-TextPreservingEncoding (Read-BytesShared $Path)
+$sourceChangedWhileReading = (Get-FileStamp $Path) -ne $stampBeforeRead
+if ($sourceChangedWhileReading -and $InPlace -and -not $DryRun) {
+    throw "'$Path' changed while it was being read (SIUS may still be writing to it). Nothing was written. Finish the session in SIUS and run again."
+}
 $newline = if ($source.Text.Contains("`r`n")) { "`r`n" } elseif ($source.Text.Contains("`n")) { "`n" } else { [Environment]::NewLine }
-$hadFinalNewline = $source.Text.EndsWith("`n") -or $source.Text.EndsWith("`r")
-$lines = @($source.Text -split "`r`n|`n|`r")
-if ($hadFinalNewline -and $lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines[0..($lines.Count-2)]) }
+# Each row keeps its own line ending, so a file with mixed endings comes out exactly as it went in.
+# The capture group makes Split return the endings too: line, ending, line, ending, ..., last line.
+$parts = [regex]::Split($source.Text, "(`r`n|`n|`r)")
+$lineList = New-Object System.Collections.Generic.List[string]
+$endingList = New-Object System.Collections.Generic.List[string]
+for ($i = 0; $i -lt $parts.Length; $i += 2) {
+    $lineList.Add($parts[$i])
+    $endingList.Add($(if ($i + 1 -lt $parts.Length) { $parts[$i + 1] } else { '' }))
+}
+# A final line ending leaves an empty last piece that is not a row.
+if ($lineList.Count -gt 1 -and $lineList[$lineList.Count-1] -eq '') {
+    $lineList.RemoveAt($lineList.Count-1); $endingList.RemoveAt($endingList.Count-1)
+}
+$lines = $lineList.ToArray()
+$endings = $endingList.ToArray()
 
 $warnings = New-Object System.Collections.Generic.List[string]
 $issues = New-Object System.Collections.Generic.List[string]
@@ -168,6 +231,10 @@ $outLines = New-Object System.Collections.Generic.List[string]
 $skippedLines = New-Object System.Collections.Generic.List[string]
 $changed = 0; $inspected = 0
 if ($source.Note) { $warnings.Add($source.Note) }
+if (-not $InPlace -and -not $PSBoundParameters.ContainsKey('OutputDir') -and [IO.Path]::GetFileName($sourceDir) -ieq 'Upload') {
+    $warnings.Add("The selected file is already in an 'Upload' folder, so it is probably a repaired copy. Select the original SIUS file instead; the copy is written to '$outputFolder'.")
+}
+if ($sourceChangedWhileReading) { $warnings.Add('The source file changed while it was being read (SIUS may still be writing to it). The repaired copy may be missing the newest rows; run again once the session is finished.') }
 
 # Pass 1: parse every row once.
 $parsed = New-Object object[] $lines.Count
@@ -179,10 +246,12 @@ for ($row=0; $row -lt $lines.Count; $row++) {
     try { $parsed[$row] = Get-CsvFields $lines[$row] } catch { $parseErrors[$row] = $_.Exception.Message }
 }
 
-# Header detection: a PlayerNumber header names the column; otherwise a non-numeric
-# shooter field in the first row means that row is a header and -PlayerColumn is used.
+# Header detection: a PlayerNumber header names the column. Otherwise the first row is a header
+# only if its shooter field is not a number AND its third field is not a 0/1/True/False value:
+# a data row with an empty or odd shooter number must not be skipped as if it were a header.
 $playerIndex = $PlayerColumn - 1
 $headerRow = -1
+$booleanLike = '^(0|1|true|false)$'
 if ($firstRow -ge 0 -and $null -ne $parsed[$firstRow]) {
     $first = $parsed[$firstRow]
     $named = -1
@@ -191,8 +260,16 @@ if ($firstRow -ge 0 -and $null -ne $parsed[$firstRow]) {
     }
     if ($named -ge 0) {
         $playerIndex = $named; $headerRow = $firstRow
-    } elseif ($first.Count -gt $playerIndex -and (Get-UnquotedValue $first[$playerIndex].Raw).Trim() -notmatch '^\d+$') {
-        $headerRow = $firstRow
+    } elseif ($first.Count -gt $playerIndex) {
+        $firstShooter = (Get-UnquotedValue $first[$playerIndex].Raw).Trim()
+        $firstThird = if ($first.Count -ge 3) { (Get-UnquotedValue $first[2].Raw).Trim() } else { '' }
+        if ($firstShooter -notmatch '^\d+$') {
+            if ($firstThird -match $booleanLike) {
+                $warnings.Add("Row $($firstRow+1) has a shooter number that is not a number ('$firstShooter') but its field 3 holds a 0/1/True/False value, so it was treated as data, not as a header. Check that row.")
+            } else {
+                $headerRow = $firstRow
+            }
+        }
     }
 }
 if ($headerRow -ge 0) { $warnings.Add("Row $($headerRow+1) was treated as a header and left unchanged.") }
@@ -213,21 +290,23 @@ if ($expected -le 0 -and $counts.Count -gt 0) {
 for ($row=0; $row -lt $lines.Count; $row++) {
     $original = $lines[$row]
     $number = $row + 1
-    if ([string]::IsNullOrWhiteSpace($original)) { $outLines.Add($original); continue }
+    if ([string]::IsNullOrWhiteSpace($original)) { $outLines.Add($original + $endings[$row]); continue }
     $inspected++
     if ($parseErrors.ContainsKey($row)) {
         $invalidRows.Add($number); $issues.Add("row ${number}: $($parseErrors[$row])")
-        $outLines.Add($original); continue
+        $outLines.Add($original + $endings[$row]); continue
     }
-    if ($row -eq $headerRow) { $outLines.Add($original); continue }
+    if ($row -eq $headerRow) { $outLines.Add($original + $endings[$row]); continue }
 
     $fields = $parsed[$row]
     if ($fields.Count -lt 3) {
         $invalidRows.Add($number); $issues.Add("row ${number}: only $($fields.Count) field(s), field 3 is missing")
-        $outLines.Add($original); continue
+        $outLines.Add($original + $endings[$row]); continue
     }
     if ($expected -gt 0 -and $fields.Count -ne $expected) {
+        # Fields may be shifted in a row of the wrong length, so field 3 is not trusted: leave the row as it is.
         $invalidRows.Add($number); $issues.Add("row ${number}: $($fields.Count) fields, expected $expected")
+        $outLines.Add($original + $endings[$row]); continue
     }
 
     $line = $original
@@ -247,7 +326,7 @@ for ($row=0; $row -lt $lines.Count; $row++) {
         if ($ExcludePlayerZero) { $skippedLines.Add($original); continue }
     }
 
-    $outLines.Add($line)
+    $outLines.Add($line + $endings[$row])
     if ($converted) { $changed++ }
 }
 
@@ -258,21 +337,22 @@ if ($playerZeroRows.Count) {
         $warnings.Add("Shooter number 0 (field $($playerIndex+1)) was found. These rows remain in the output and DGI is likely to answer HTTP 500. Re-run with -ExcludePlayerZero to set them aside. They are never reassigned to another shooter.")
     }
 }
+# An export with no data rows most likely means the export went wrong, not that there is nothing to do.
+$dataRows = $inspected - $(if ($headerRow -ge 0) { 1 } else { 0 })
+if ($dataRows -le 0) { $warnings.Add('The file contains no data rows. Check the SIUS export before uploading anything.') }
 if ($invalidRows.Count) { $warnings.Add('Some rows could not be safely parsed or have an unexpected field count and were left unchanged.') }
 if ($badValueRows.Count) { $warnings.Add('Some rows have a third field that SPConnector cannot parse as Boolean. They were left unchanged.') }
 
-$resultText = [string]::Join($newline,$outLines.ToArray()) + $(if ($hadFinalNewline) { $newline } else { '' })
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$resultText = [string]::Concat($outLines.ToArray())
+# If the source had no final line ending and its last row was excluded, do not end the output with one.
+if ($endings.Length -gt 0 -and $endings[$endings.Length-1] -eq '') { $resultText = $resultText -replace '(\r\n|\n|\r)$', '' }
 $backup = "$Path.backup-$stamp"
-if (-not $ReportPath) {
-    $reportDir = if ($InPlace -or $DryRun) { $sourceDir } else { $outputFolder }
-    $ReportPath = Join-Path $reportDir "$baseName.report-$stamp.txt"
-}
+if (-not $ReportPath) { $ReportPath = Join-Path $logFolder "$baseName.report-$stamp.txt" }
 $mode = if ($DryRun) { 'DRY RUN - nothing written except this report' } elseif ($InPlace) { 'REPAIR IN PLACE' } else { 'REPAIR TO COPY' }
 $headerText = if ($headerRow -ge 0) { "row $($headerRow+1)" } else { 'none' }
 $report = New-Object System.Collections.Generic.List[string]
 $report.AddRange([string[]]@(
-    'SIUS CSV Guardian report', "Mode: $mode", "Source file: $Path",
+    "SIUS CSV Guardian $GuardianVersion report", "Mode: $mode", "Source file: $Path",
     "Output file: $(if ($DryRun) { '(dry run)' } else { $outputPath })",
     "Rows inspected: $inspected", "Header row: $headerText",
     "Shooter number field: $($playerIndex+1)", "Expected fields per row: $(if ($expected -gt 0) { $expected } else { 'unknown' })",
@@ -287,20 +367,30 @@ $report.AddRange([string[]]@(
 if ($issues.Count) { $report.Add('Details:'); foreach ($item in $issues) { $report.Add("  - $item") } }
 
 if (-not $DryRun) {
+    # Saved first, so the excluded rows exist somewhere before they disappear from the output.
+    if ($skippedLines.Count) {
+        $skippedText = [string]::Join($newline,$skippedLines.ToArray()) + $newline
+        Write-TextAtomically $skippedPath $skippedText $source.Encoding $source.Bom
+        $report.Add("Excluded rows saved to: $skippedPath")
+    }
     if ($InPlace) {
         if ($changed -gt 0 -or $skippedLines.Count -gt 0) {
+            Wait-TestPause
+            # Rows SIUS added after the read are not in $resultText, so replacing the file now would lose them.
+            if ((Get-FileStamp $Path) -ne $stampBeforeRead) {
+                throw "'$Path' changed after it was read (SIUS may still be writing to it). Nothing was written, so no rows were lost. Finish the session in SIUS and run again."
+            }
             Copy-Item -LiteralPath $Path -Destination $backup -ErrorAction Stop
-            Write-TextAtomically $Path $resultText $source.Encoding $source.Bom
+            try {
+                Write-TextAtomically $Path $resultText $source.Encoding $source.Bom
+            } catch [IO.IOException] {
+                throw "Could not replace '$Path'. It may be open in another program (for example SIUS Data). The original is unchanged and a backup is at '$backup'. Close it and run again, or run without -InPlace. Details: $($_.Exception.Message)"
+            }
             $report.Add("Backup: $backup")
         } else { $report.Add('Backup: not created because the CSV required no changes.') }
     } else {
         Write-TextAtomically $outputPath $resultText $source.Encoding $source.Bom
         $report.Add('Source file: left untouched.')
-    }
-    if ($skippedLines.Count) {
-        $skippedText = [string]::Join($newline,$skippedLines.ToArray()) + $newline
-        Write-TextAtomically $skippedPath $skippedText $source.Encoding $source.Bom
-        $report.Add("Excluded rows saved to: $skippedPath")
     }
 }
 $reportFolder = [IO.Path]::GetDirectoryName($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath))
@@ -314,5 +404,5 @@ if (-not $NoGui) {
     $icon = if ($warnings.Count) { [Windows.Forms.MessageBoxIcon]::Warning } else { [Windows.Forms.MessageBoxIcon]::Information }
     [void][Windows.Forms.MessageBox]::Show(($report -join [Environment]::NewLine),'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,$icon)
 }
-$unresolved = ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
+$unresolved = ($dataRows -le 0) -or ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
 if ($unresolved) { exit 2 }

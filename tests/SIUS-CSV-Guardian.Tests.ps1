@@ -3,9 +3,18 @@ BeforeAll {
     $shell = (Get-Process -Id $PID).Path
     $utf8 = New-Object Text.UTF8Encoding($false)
 
+    # $OutputReport may be empty, to let the script choose the report location itself.
+    function Start-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
+        $arguments = @('-NoProfile','-File',('"{0}"' -f $scriptPath),'-Path',('"{0}"' -f $InputPath),'-NoGui')
+        if ($OutputReport) { $arguments += @('-ReportPath',('"{0}"' -f $OutputReport)) }
+        $process = Start-Process -FilePath $shell -ArgumentList ($arguments + $Extra) -PassThru -NoNewWindow
+        # Windows PowerShell 5.1 reports ExitCode as $null after WaitForExit() unless the handle is read early.
+        $null = $process.Handle
+        return $process
+    }
     function Run-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
-        $arguments = @('-NoProfile','-File',('"{0}"' -f $scriptPath),'-Path',('"{0}"' -f $InputPath),'-NoGui','-ReportPath',('"{0}"' -f $OutputReport)) + $Extra
-        $process = Start-Process -FilePath $shell -ArgumentList $arguments -Wait -PassThru -NoNewWindow
+        $process = Start-Guardian $InputPath $OutputReport $Extra
+        $process.WaitForExit()
         return $process.ExitCode
     }
     function Write-Csv([string]$FilePath, [string[]]$Rows, [string]$Eol = "`r`n") {
@@ -20,8 +29,19 @@ BeforeAll {
 
 Describe 'SIUS CSV Guardian' {
     BeforeEach {
+        # Pester cleans TestDrive per Describe/Context, not per It: start every test from an empty folder.
+        Get-ChildItem -LiteralPath $TestDrive -Force | Remove-Item -Recurse -Force
         $case = Join-Path $TestDrive 'input.csv'
         $upload = Join-Path $TestDrive 'Upload'
+        $guardian = Join-Path $TestDrive 'Guardian'
+    }
+
+    It 'reports the same version as the VERSION file' {
+        $version = (Get-Content (Join-Path $PSScriptRoot '..\VERSION') -Raw).Trim()
+        (Get-Content $scriptPath -Raw) | Should -Match ([regex]::Escape("`$GuardianVersion = '$version'"))
+        Write-Csv $case @((New-Row '5' '1'))
+        Run-Guardian $case (Join-Path $TestDrive 'ver.txt') | Should -Be 0
+        Read-Csv (Join-Path $TestDrive 'ver.txt') | Should -Match ([regex]::Escape("SIUS CSV Guardian $version report"))
     }
 
     Context 'default mode (repaired copy)' {
@@ -36,6 +56,14 @@ Describe 'SIUS CSV Guardian' {
             @(Get-ChildItem "$case.backup-*" -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
+        It 'replaces the copy from an earlier run' {
+            Write-Csv $case @((New-Row '5' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'r1.txt') | Should -Be 0
+            Write-Csv $case @((New-Row '5' '1'))
+            Run-Guardian $case (Join-Path $TestDrive 'r2.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Match ';True;'
+        }
+
         It 'writes nothing but the report during dry run' {
             Write-Csv $case @((New-Row '7' '0'))
             Run-Guardian $case (Join-Path $TestDrive 'dry.txt') @('-DryRun') | Should -Be 0
@@ -46,6 +74,20 @@ Describe 'SIUS CSV Guardian' {
         It 'refuses an output folder equal to the source folder' {
             Write-Csv $case @((New-Row '7' '0'))
             Run-Guardian $case (Join-Path $TestDrive 'x.txt') @('-OutputDir', ('"{0}"' -f $TestDrive)) | Should -Not -Be 0
+        }
+
+        It 'refuses a log folder equal to the output folder' {
+            Write-Csv $case @((New-Row '7' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'x.txt') @('-LogDir', ('"{0}"' -f $upload)) | Should -Not -Be 0
+            Test-Path (Join-Path $upload 'input.csv') | Should -BeFalse
+        }
+
+        It 'keeps the report and excluded rows out of the Upload folder' {
+            Write-Csv $case @((New-Row '0' '1'), (New-Row '5' '1'))
+            Run-Guardian $case '' @('-ExcludePlayerZero') | Should -Be 0
+            @(Get-ChildItem $upload | ForEach-Object Name) | Should -Be @('input.csv')
+            @(Get-ChildItem $guardian -Filter 'input.report-*.txt').Count | Should -Be 1
+            @(Get-ChildItem $guardian -Filter 'input.skipped-*.csv').Count | Should -Be 1
         }
     }
 
@@ -64,6 +106,25 @@ Describe 'SIUS CSV Guardian' {
             Run-Guardian $case (Join-Path $TestDrive 'two.txt') @('-InPlace') | Should -Be 0
             (Get-Content $case -Raw) | Should -Be $afterFirst
             @(Get-ChildItem "$case.backup-*").Count | Should -Be 1
+        }
+
+        It 'writes nothing if SIUS changes the file after it was read' {
+            $rows = @((New-Row '5' '0'))
+            Write-Csv $case $rows
+            $signal = Join-Path $TestDrive 'pause'
+            $env:SIUS_GUARDIAN_TEST_PAUSE = $signal
+            try { $process = Start-Guardian $case (Join-Path $TestDrive 'p.txt') @('-InPlace') }
+            finally { Remove-Item Env:SIUS_GUARDIAN_TEST_PAUSE }
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path "$signal.ready") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Test-Path "$signal.ready" | Should -BeTrue
+            # SIUS appends a new session row after Guardian has read the file.
+            [IO.File]::AppendAllText($case, "`r`n" + (New-Row '6' '1'), $utf8)
+            [IO.File]::WriteAllText("$signal.go", '')
+            $process.WaitForExit()
+            $process.ExitCode | Should -Not -Be 0
+            Read-Csv $case | Should -Be (($rows + (New-Row '6' '1')) -join "`r`n")
+            @(Get-ChildItem "$case.backup-*" -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
     }
 
@@ -97,9 +158,31 @@ Describe 'SIUS CSV Guardian' {
             $out | Should -HaveCount 21
             ($out | Where-Object { $_ -notmatch '^147101;' }) | Should -BeNullOrEmpty
             ($out | ForEach-Object { ($_ -split ';').Count } | Select-Object -Unique) | Should -Be 28
-            $skipped = (Read-Csv (Join-Path $upload 'input.skipped.csv')) -split "`r`n" | Where-Object { $_ -ne '' }
+            $skippedFile = @(Get-ChildItem $guardian -Filter 'input.skipped-*.csv')
+            $skippedFile | Should -HaveCount 1
+            $skipped = (Read-Csv $skippedFile[0].FullName) -split "`r`n" | Where-Object { $_ -ne '' }
             $skipped | Should -HaveCount 10
             ($skipped | Where-Object { $_ -notmatch '^0;' }) | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'header detection' {
+        It 'treats a first row with a non-numeric shooter number but a 0/1 third field as data' {
+            Write-Csv $case @((New-Row '' '1'), (New-Row '5' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'hd.txt') | Should -Be 0
+            $out = (Read-Csv (Join-Path $upload 'input.csv')) -split "`r`n"
+            $out[0] | Should -Match '^;S;True;'
+            $out[1] | Should -Match '^5;S;False;'
+            $report = Read-Csv (Join-Path $TestDrive 'hd.txt')
+            $report | Should -Match 'Header row: none'
+            $report | Should -Match "Row 1 has a shooter number that is not a number \(''\)"
+        }
+
+        It 'treats a first row with a non-numeric shooter number and a non-Boolean third field as a header' {
+            Write-Csv $case @('Nr;Session;Flag;Score', '5;A;0;100')
+            Run-Guardian $case (Join-Path $TestDrive 'hh.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Be ('Nr;Session;Flag;Score', '5;A;False;100' -join "`r`n")
+            Read-Csv (Join-Path $TestDrive 'hh.txt') | Should -Match 'Header row: row 1'
         }
     }
 
@@ -110,10 +193,33 @@ Describe 'SIUS CSV Guardian' {
             Read-Csv (Join-Path $TestDrive 'v.txt') | Should -Match "row 2 field 3: unexpected value 'X'"
         }
 
+        It 'flags an empty file' {
+            [IO.File]::WriteAllBytes($case, [byte[]]@())
+            Run-Guardian $case (Join-Path $TestDrive 'empty.txt') | Should -Be 2
+            Read-Csv (Join-Path $TestDrive 'empty.txt') | Should -Match 'The file contains no data rows'
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Be ''
+        }
+
+        It 'flags a file that has only a header row' {
+            Write-Csv $case @('PlayerNumber;Session;Flag;Score')
+            Run-Guardian $case (Join-Path $TestDrive 'header-only.txt') | Should -Be 2
+            Read-Csv (Join-Path $TestDrive 'header-only.txt') | Should -Match 'The file contains no data rows'
+        }
+
         It 'flags rows whose field count differs from the rest' {
             Write-Csv $case @((New-Row '5' '1'), (New-Row '5' '1'), (New-Row '5' '1' 20))
             Run-Guardian $case (Join-Path $TestDrive 'f.txt') | Should -Be 2
             Read-Csv (Join-Path $TestDrive 'f.txt') | Should -Match 'row 3: 20 fields, expected 28'
+        }
+
+        It 'leaves a row with the wrong field count unchanged' {
+            $short = New-Row '5' '1' 20
+            Write-Csv $case @((New-Row '5' '1'), (New-Row '5' '1'), $short)
+            Run-Guardian $case (Join-Path $TestDrive 'w.txt') | Should -Be 2
+            $out = (Read-Csv (Join-Path $upload 'input.csv')) -split "`r`n"
+            $out[2] | Should -Be $short
+            $out[0] | Should -Match ';True;'
+            Read-Csv (Join-Path $TestDrive 'w.txt') | Should -Match 'Third-field Boolean replacements: 2'
         }
     }
 
@@ -133,6 +239,41 @@ Describe 'SIUS CSV Guardian' {
             $out = [IO.File]::ReadAllBytes((Join-Path $upload 'input.csv'))
             $out[0..2] | Should -Be @(0xEF,0xBB,0xBF)
             $utf8.GetString($out, 3, $out.Length - 3) | Should -Be "5;A;False;1`n5;B;True;2`n"
+        }
+
+        It 'keeps mixed line endings exactly as they were' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r`n5;B;1;2`n5;C;0;3`r`n", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'mix.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly "5;A;False;1`r`n5;B;True;2`n5;C;False;3`r`n"
+        }
+
+        It 'keeps CR-only line endings' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r5;B;1;2", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'cr.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly "5;A;False;1`r5;B;True;2"
+        }
+
+        It 'does not add a final line ending when the excluded last row had none' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r`n0;B;1;2", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'last.txt') @('-ExcludePlayerZero') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly '5;A;False;1'
+        }
+
+        It 'preserves UTF-16 LE with BOM' {
+            $unicode = [Text.Encoding]::Unicode
+            [IO.File]::WriteAllBytes($case, ([byte[]](0xFF,0xFE) + $unicode.GetBytes("5;Bj" + [char]0xF8 + "rn;0;1`r`n")))
+            Run-Guardian $case (Join-Path $TestDrive 'u16.txt') | Should -Be 0
+            $out = [IO.File]::ReadAllBytes((Join-Path $upload 'input.csv'))
+            $out[0..1] | Should -Be @(0xFF,0xFE)
+            $unicode.GetString($out, 2, $out.Length - 2) | Should -BeExactly ("5;Bj" + [char]0xF8 + "rn;False;1`r`n")
+        }
+
+        It 'warns when the selected file is already in an Upload folder' {
+            New-Item -ItemType Directory -Path $upload | Out-Null
+            $copy = Join-Path $upload 'input.csv'
+            Write-Csv $copy @((New-Row '5' '1'))
+            Run-Guardian $copy (Join-Path $TestDrive 'again.txt') | Should -Be 0
+            Read-Csv (Join-Path $TestDrive 'again.txt') | Should -Match "already in an 'Upload' folder"
         }
 
         It 'reads a file that another process still has open for writing' {

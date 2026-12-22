@@ -7,7 +7,10 @@ BeforeAll {
     function Start-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
         $arguments = @('-NoProfile','-File',('"{0}"' -f $scriptPath),'-Path',('"{0}"' -f $InputPath),'-NoGui')
         if ($OutputReport) { $arguments += @('-ReportPath',('"{0}"' -f $OutputReport)) }
-        return Start-Process -FilePath $shell -ArgumentList ($arguments + $Extra) -PassThru -NoNewWindow
+        $process = Start-Process -FilePath $shell -ArgumentList ($arguments + $Extra) -PassThru -NoNewWindow
+        # Windows PowerShell 5.1 reports ExitCode as $null after WaitForExit() unless the handle is read early.
+        $null = $process.Handle
+        return $process
     }
     function Run-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
         $process = Start-Guardian $InputPath $OutputReport $Extra

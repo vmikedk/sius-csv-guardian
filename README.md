@@ -17,7 +17,7 @@ By default the **original file is not touched**: the repaired copy is written to
 
 ## Shooter number 0
 
-An upload containing a result group with shooter number 0 made DGI answer HTTP 500. The utility finds these rows by position (field 1, `-PlayerColumn` to change) when the file has no header, or through a `PlayerNumber` header when there is one. A first row with a non-numeric shooter field is treated as a header.
+An upload containing a result group with shooter number 0 made DGI answer HTTP 500. The utility finds these rows by position (field 1, `-PlayerColumn` to change) when the file has no header, or through a `PlayerNumber` header when there is one. A first row with a non-numeric shooter field is treated as a header only if its third field is not `0`, `1`, `True` or `False`; otherwise it is processed as data and the report warns about it, so a data row is never skipped as a header.
 
 - Default: rows are kept and reported (exit code 2).
 - `-ExcludePlayerZero` (or `Run-SIUS-CSV-Guardian-ExcludePlayerZero.cmd`): rows are removed from the repaired copy and saved to `Guardian\<name>.skipped-<timestamp>.csv`. They are **never reassigned** to another shooter; review them by hand.

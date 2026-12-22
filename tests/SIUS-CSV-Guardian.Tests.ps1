@@ -155,6 +155,26 @@ Describe 'SIUS CSV Guardian' {
         }
     }
 
+    Context 'header detection' {
+        It 'treats a first row with a non-numeric shooter number but a 0/1 third field as data' {
+            Write-Csv $case @((New-Row '' '1'), (New-Row '5' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'hd.txt') | Should -Be 0
+            $out = (Read-Csv (Join-Path $upload 'input.csv')) -split "`r`n"
+            $out[0] | Should -Match '^;S;True;'
+            $out[1] | Should -Match '^5;S;False;'
+            $report = Read-Csv (Join-Path $TestDrive 'hd.txt')
+            $report | Should -Match 'Header row: none'
+            $report | Should -Match "Row 1 has a shooter number that is not a number \(''\)"
+        }
+
+        It 'treats a first row with a non-numeric shooter number and a non-Boolean third field as a header' {
+            Write-Csv $case @('Nr;Session;Flag;Score', '5;A;0;100')
+            Run-Guardian $case (Join-Path $TestDrive 'hh.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Be ('Nr;Session;Flag;Score', '5;A;False;100' -join "`r`n")
+            Read-Csv (Join-Path $TestDrive 'hh.txt') | Should -Match 'Header row: row 1'
+        }
+    }
+
     Context 'validation' {
         It 'flags a third field that is not 0/1/True/False' {
             Write-Csv $case @((New-Row '5' '1'), (New-Row '5' 'X'))

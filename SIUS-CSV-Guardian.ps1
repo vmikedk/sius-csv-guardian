@@ -216,10 +216,12 @@ for ($row=0; $row -lt $lines.Count; $row++) {
     try { $parsed[$row] = Get-CsvFields $lines[$row] } catch { $parseErrors[$row] = $_.Exception.Message }
 }
 
-# Header detection: a PlayerNumber header names the column; otherwise a non-numeric
-# shooter field in the first row means that row is a header and -PlayerColumn is used.
+# Header detection: a PlayerNumber header names the column. Otherwise the first row is a header
+# only if its shooter field is not a number AND its third field is not a 0/1/True/False value:
+# a data row with an empty or odd shooter number must not be skipped as if it were a header.
 $playerIndex = $PlayerColumn - 1
 $headerRow = -1
+$booleanLike = '^(0|1|true|false)$'
 if ($firstRow -ge 0 -and $null -ne $parsed[$firstRow]) {
     $first = $parsed[$firstRow]
     $named = -1
@@ -228,8 +230,16 @@ if ($firstRow -ge 0 -and $null -ne $parsed[$firstRow]) {
     }
     if ($named -ge 0) {
         $playerIndex = $named; $headerRow = $firstRow
-    } elseif ($first.Count -gt $playerIndex -and (Get-UnquotedValue $first[$playerIndex].Raw).Trim() -notmatch '^\d+$') {
-        $headerRow = $firstRow
+    } elseif ($first.Count -gt $playerIndex) {
+        $firstShooter = (Get-UnquotedValue $first[$playerIndex].Raw).Trim()
+        $firstThird = if ($first.Count -ge 3) { (Get-UnquotedValue $first[2].Raw).Trim() } else { '' }
+        if ($firstShooter -notmatch '^\d+$') {
+            if ($firstThird -match $booleanLike) {
+                $warnings.Add("Row $($firstRow+1) has a shooter number that is not a number ('$firstShooter') but its field 3 holds a 0/1/True/False value, so it was treated as data, not as a header. Check that row.")
+            } else {
+                $headerRow = $firstRow
+            }
+        }
     }
 }
 if ($headerRow -ge 0) { $warnings.Add("Row $($headerRow+1) was treated as a header and left unchanged.") }

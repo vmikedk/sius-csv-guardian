@@ -3,9 +3,15 @@ BeforeAll {
     $shell = (Get-Process -Id $PID).Path
     $utf8 = New-Object Text.UTF8Encoding($false)
 
+    # $OutputReport may be empty, to let the script choose the report location itself.
+    function Start-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
+        $arguments = @('-NoProfile','-File',('"{0}"' -f $scriptPath),'-Path',('"{0}"' -f $InputPath),'-NoGui')
+        if ($OutputReport) { $arguments += @('-ReportPath',('"{0}"' -f $OutputReport)) }
+        return Start-Process -FilePath $shell -ArgumentList ($arguments + $Extra) -PassThru -NoNewWindow
+    }
     function Run-Guardian([string]$InputPath, [string]$OutputReport, [string[]]$Extra = @()) {
-        $arguments = @('-NoProfile','-File',('"{0}"' -f $scriptPath),'-Path',('"{0}"' -f $InputPath),'-NoGui','-ReportPath',('"{0}"' -f $OutputReport)) + $Extra
-        $process = Start-Process -FilePath $shell -ArgumentList $arguments -Wait -PassThru -NoNewWindow
+        $process = Start-Guardian $InputPath $OutputReport $Extra
+        $process.WaitForExit()
         return $process.ExitCode
     }
     function Write-Csv([string]$FilePath, [string[]]$Rows, [string]$Eol = "`r`n") {
@@ -22,6 +28,7 @@ Describe 'SIUS CSV Guardian' {
     BeforeEach {
         $case = Join-Path $TestDrive 'input.csv'
         $upload = Join-Path $TestDrive 'Upload'
+        $guardian = Join-Path $TestDrive 'Guardian'
     }
 
     Context 'default mode (repaired copy)' {
@@ -36,6 +43,14 @@ Describe 'SIUS CSV Guardian' {
             @(Get-ChildItem "$case.backup-*" -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
+        It 'replaces the copy from an earlier run' {
+            Write-Csv $case @((New-Row '5' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'r1.txt') | Should -Be 0
+            Write-Csv $case @((New-Row '5' '1'))
+            Run-Guardian $case (Join-Path $TestDrive 'r2.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Match ';True;'
+        }
+
         It 'writes nothing but the report during dry run' {
             Write-Csv $case @((New-Row '7' '0'))
             Run-Guardian $case (Join-Path $TestDrive 'dry.txt') @('-DryRun') | Should -Be 0
@@ -46,6 +61,20 @@ Describe 'SIUS CSV Guardian' {
         It 'refuses an output folder equal to the source folder' {
             Write-Csv $case @((New-Row '7' '0'))
             Run-Guardian $case (Join-Path $TestDrive 'x.txt') @('-OutputDir', ('"{0}"' -f $TestDrive)) | Should -Not -Be 0
+        }
+
+        It 'refuses a log folder equal to the output folder' {
+            Write-Csv $case @((New-Row '7' '0'))
+            Run-Guardian $case (Join-Path $TestDrive 'x.txt') @('-LogDir', ('"{0}"' -f $upload)) | Should -Not -Be 0
+            Test-Path (Join-Path $upload 'input.csv') | Should -BeFalse
+        }
+
+        It 'keeps the report and excluded rows out of the Upload folder' {
+            Write-Csv $case @((New-Row '0' '1'), (New-Row '5' '1'))
+            Run-Guardian $case '' @('-ExcludePlayerZero') | Should -Be 0
+            @(Get-ChildItem $upload | ForEach-Object Name) | Should -Be @('input.csv')
+            @(Get-ChildItem $guardian -Filter 'input.report-*.txt').Count | Should -Be 1
+            @(Get-ChildItem $guardian -Filter 'input.skipped-*.csv').Count | Should -Be 1
         }
     }
 
@@ -64,6 +93,25 @@ Describe 'SIUS CSV Guardian' {
             Run-Guardian $case (Join-Path $TestDrive 'two.txt') @('-InPlace') | Should -Be 0
             (Get-Content $case -Raw) | Should -Be $afterFirst
             @(Get-ChildItem "$case.backup-*").Count | Should -Be 1
+        }
+
+        It 'writes nothing if SIUS changes the file after it was read' {
+            $rows = @((New-Row '5' '0'))
+            Write-Csv $case $rows
+            $signal = Join-Path $TestDrive 'pause'
+            $env:SIUS_GUARDIAN_TEST_PAUSE = $signal
+            try { $process = Start-Guardian $case (Join-Path $TestDrive 'p.txt') @('-InPlace') }
+            finally { Remove-Item Env:SIUS_GUARDIAN_TEST_PAUSE }
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path "$signal.ready") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Test-Path "$signal.ready" | Should -BeTrue
+            # SIUS appends a new session row after Guardian has read the file.
+            [IO.File]::AppendAllText($case, "`r`n" + (New-Row '6' '1'), $utf8)
+            [IO.File]::WriteAllText("$signal.go", '')
+            $process.WaitForExit()
+            $process.ExitCode | Should -Not -Be 0
+            Read-Csv $case | Should -Be (($rows + (New-Row '6' '1')) -join "`r`n")
+            @(Get-ChildItem "$case.backup-*" -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
     }
 
@@ -97,7 +145,9 @@ Describe 'SIUS CSV Guardian' {
             $out | Should -HaveCount 21
             ($out | Where-Object { $_ -notmatch '^147101;' }) | Should -BeNullOrEmpty
             ($out | ForEach-Object { ($_ -split ';').Count } | Select-Object -Unique) | Should -Be 28
-            $skipped = (Read-Csv (Join-Path $upload 'input.skipped.csv')) -split "`r`n" | Where-Object { $_ -ne '' }
+            $skippedFile = @(Get-ChildItem $guardian -Filter 'input.skipped-*.csv')
+            $skippedFile | Should -HaveCount 1
+            $skipped = (Read-Csv $skippedFile[0].FullName) -split "`r`n" | Where-Object { $_ -ne '' }
             $skipped | Should -HaveCount 10
             ($skipped | Where-Object { $_ -notmatch '^0;' }) | Should -BeNullOrEmpty
         }
@@ -114,6 +164,16 @@ Describe 'SIUS CSV Guardian' {
             Write-Csv $case @((New-Row '5' '1'), (New-Row '5' '1'), (New-Row '5' '1' 20))
             Run-Guardian $case (Join-Path $TestDrive 'f.txt') | Should -Be 2
             Read-Csv (Join-Path $TestDrive 'f.txt') | Should -Match 'row 3: 20 fields, expected 28'
+        }
+
+        It 'leaves a row with the wrong field count unchanged' {
+            $short = New-Row '5' '1' 20
+            Write-Csv $case @((New-Row '5' '1'), (New-Row '5' '1'), $short)
+            Run-Guardian $case (Join-Path $TestDrive 'w.txt') | Should -Be 2
+            $out = (Read-Csv (Join-Path $upload 'input.csv')) -split "`r`n"
+            $out[2] | Should -Be $short
+            $out[0] | Should -Match ';True;'
+            Read-Csv (Join-Path $TestDrive 'w.txt') | Should -Match 'Third-field Boolean replacements: 2'
         }
     }
 

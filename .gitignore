@@ -1,6 +1,7 @@
 *.backup-*
 *.report-*.txt
 Upload/
-*.skipped.csv
+*.skipped-*.csv
+Guardian/
 .guardian-*.tmp
 .DS_Store

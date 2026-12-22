@@ -9,6 +9,9 @@ param(
     [string]$OutputDir,
     # Legacy behaviour: modify the source file itself (a backup is made first).
     [switch]$InPlace,
+    # Folder for the report and the excluded shooter-0 rows. Default: a "Guardian" folder next to the
+    # source file. Kept apart from the Upload folder so that only the repaired copy is there.
+    [string]$LogDir,
     # 1-based column holding the shooter number when the file has no PlayerNumber header.
     [ValidateRange(1,1000)]
     [int]$PlayerColumn = 1,
@@ -77,6 +80,26 @@ function Read-BytesShared {
     }
 }
 
+# Size and last-write time, to notice SIUS writing to the file while Guardian is running.
+function Get-FileStamp {
+    param([string]$FilePath)
+    # The length comes from an open handle: on NTFS the directory entry of a file that another
+    # program has open can show an old size.
+    $stream = New-Object IO.FileStream($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $length = $stream.Length } finally { $stream.Dispose() }
+    return "$length|$([IO.File]::GetLastWriteTimeUtc($FilePath).Ticks)"
+}
+
+# Test hook only: when SIUS_GUARDIAN_TEST_PAUSE is set, signal "<value>.ready" and wait for "<value>.go",
+# so a test can change the source file at this exact point. Does nothing in normal use.
+function Wait-TestPause {
+    $signal = $env:SIUS_GUARDIAN_TEST_PAUSE
+    if (-not $signal) { return }
+    [IO.File]::WriteAllText("$signal.ready", '')
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-Path -LiteralPath "$signal.go") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+}
+
 # Decodes strictly. A file that is not valid UTF-8 (and has no BOM) is decoded as Latin-1,
 # which round-trips every byte exactly, so characters such as aeo/AEO in Windows-1252 are never replaced.
 function Read-TextPreservingEncoding {
@@ -115,7 +138,8 @@ function Write-TextAtomically {
         if ($Bom.Length) { [Array]::Copy($Bom,0,$all,0,$Bom.Length) }
         [Array]::Copy($body,0,$all,$Bom.Length,$body.Length)
         [IO.File]::WriteAllBytes($temp,$all)
-        if (Test-Path -LiteralPath $FilePath) { [IO.File]::Replace($temp,$FilePath,$null) }
+        # [NullString]::Value, not $null: PowerShell passes $null to a string parameter as '', which Replace rejects.
+        if (Test-Path -LiteralPath $FilePath) { [IO.File]::Replace($temp,$FilePath,[NullString]::Value) }
         else { [IO.File]::Move($temp,$FilePath) }
     } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
@@ -151,9 +175,21 @@ if ($InPlace) {
     }
     $outputPath = Join-Path $outputFolder ([IO.Path]::GetFileName($Path))
 }
-$skippedPath = Join-Path $outputFolder "$baseName.skipped.csv"
+if (-not $LogDir) { $LogDir = Join-Path $sourceDir 'Guardian' }
+$logFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogDir)
+if (-not $InPlace -and $logFolder.TrimEnd('\','/') -ieq $outputFolder.TrimEnd('\','/')) {
+    throw 'LogDir must be a different folder than OutputDir, so that only the repaired copy is in the upload folder.'
+}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+# Timestamped, so a file from an earlier run is never mistaken for this run's result.
+$skippedPath = Join-Path $logFolder "$baseName.skipped-$stamp.csv"
 
+$stampBeforeRead = Get-FileStamp $Path
 $source = Read-TextPreservingEncoding (Read-BytesShared $Path)
+$sourceChangedWhileReading = (Get-FileStamp $Path) -ne $stampBeforeRead
+if ($sourceChangedWhileReading -and $InPlace -and -not $DryRun) {
+    throw "'$Path' changed while it was being read (SIUS may still be writing to it). Nothing was written. Finish the session in SIUS and run again."
+}
 $newline = if ($source.Text.Contains("`r`n")) { "`r`n" } elseif ($source.Text.Contains("`n")) { "`n" } else { [Environment]::NewLine }
 $hadFinalNewline = $source.Text.EndsWith("`n") -or $source.Text.EndsWith("`r")
 $lines = @($source.Text -split "`r`n|`n|`r")
@@ -168,6 +204,7 @@ $outLines = New-Object System.Collections.Generic.List[string]
 $skippedLines = New-Object System.Collections.Generic.List[string]
 $changed = 0; $inspected = 0
 if ($source.Note) { $warnings.Add($source.Note) }
+if ($sourceChangedWhileReading) { $warnings.Add('The source file changed while it was being read (SIUS may still be writing to it). The repaired copy may be missing the newest rows; run again once the session is finished.') }
 
 # Pass 1: parse every row once.
 $parsed = New-Object object[] $lines.Count
@@ -227,7 +264,9 @@ for ($row=0; $row -lt $lines.Count; $row++) {
         $outLines.Add($original); continue
     }
     if ($expected -gt 0 -and $fields.Count -ne $expected) {
+        # Fields may be shifted in a row of the wrong length, so field 3 is not trusted: leave the row as it is.
         $invalidRows.Add($number); $issues.Add("row ${number}: $($fields.Count) fields, expected $expected")
+        $outLines.Add($original); continue
     }
 
     $line = $original
@@ -262,12 +301,8 @@ if ($invalidRows.Count) { $warnings.Add('Some rows could not be safely parsed or
 if ($badValueRows.Count) { $warnings.Add('Some rows have a third field that SPConnector cannot parse as Boolean. They were left unchanged.') }
 
 $resultText = [string]::Join($newline,$outLines.ToArray()) + $(if ($hadFinalNewline) { $newline } else { '' })
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $backup = "$Path.backup-$stamp"
-if (-not $ReportPath) {
-    $reportDir = if ($InPlace -or $DryRun) { $sourceDir } else { $outputFolder }
-    $ReportPath = Join-Path $reportDir "$baseName.report-$stamp.txt"
-}
+if (-not $ReportPath) { $ReportPath = Join-Path $logFolder "$baseName.report-$stamp.txt" }
 $mode = if ($DryRun) { 'DRY RUN - nothing written except this report' } elseif ($InPlace) { 'REPAIR IN PLACE' } else { 'REPAIR TO COPY' }
 $headerText = if ($headerRow -ge 0) { "row $($headerRow+1)" } else { 'none' }
 $report = New-Object System.Collections.Generic.List[string]
@@ -287,20 +322,30 @@ $report.AddRange([string[]]@(
 if ($issues.Count) { $report.Add('Details:'); foreach ($item in $issues) { $report.Add("  - $item") } }
 
 if (-not $DryRun) {
+    # Saved first, so the excluded rows exist somewhere before they disappear from the output.
+    if ($skippedLines.Count) {
+        $skippedText = [string]::Join($newline,$skippedLines.ToArray()) + $newline
+        Write-TextAtomically $skippedPath $skippedText $source.Encoding $source.Bom
+        $report.Add("Excluded rows saved to: $skippedPath")
+    }
     if ($InPlace) {
         if ($changed -gt 0 -or $skippedLines.Count -gt 0) {
+            Wait-TestPause
+            # Rows SIUS added after the read are not in $resultText, so replacing the file now would lose them.
+            if ((Get-FileStamp $Path) -ne $stampBeforeRead) {
+                throw "'$Path' changed after it was read (SIUS may still be writing to it). Nothing was written, so no rows were lost. Finish the session in SIUS and run again."
+            }
             Copy-Item -LiteralPath $Path -Destination $backup -ErrorAction Stop
-            Write-TextAtomically $Path $resultText $source.Encoding $source.Bom
+            try {
+                Write-TextAtomically $Path $resultText $source.Encoding $source.Bom
+            } catch [IO.IOException] {
+                throw "Could not replace '$Path'. It may be open in another program (for example SIUS Data). The original is unchanged and a backup is at '$backup'. Close it and run again, or run without -InPlace. Details: $($_.Exception.Message)"
+            }
             $report.Add("Backup: $backup")
         } else { $report.Add('Backup: not created because the CSV required no changes.') }
     } else {
         Write-TextAtomically $outputPath $resultText $source.Encoding $source.Bom
         $report.Add('Source file: left untouched.')
-    }
-    if ($skippedLines.Count) {
-        $skippedText = [string]::Join($newline,$skippedLines.ToArray()) + $newline
-        Write-TextAtomically $skippedPath $skippedText $source.Encoding $source.Bom
-        $report.Add("Excluded rows saved to: $skippedPath")
     }
 }
 $reportFolder = [IO.Path]::GetDirectoryName($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath))

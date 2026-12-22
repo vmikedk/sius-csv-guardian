@@ -182,6 +182,19 @@ Describe 'SIUS CSV Guardian' {
             Read-Csv (Join-Path $TestDrive 'v.txt') | Should -Match "row 2 field 3: unexpected value 'X'"
         }
 
+        It 'flags an empty file' {
+            [IO.File]::WriteAllBytes($case, [byte[]]@())
+            Run-Guardian $case (Join-Path $TestDrive 'empty.txt') | Should -Be 2
+            Read-Csv (Join-Path $TestDrive 'empty.txt') | Should -Match 'The file contains no data rows'
+            Read-Csv (Join-Path $upload 'input.csv') | Should -Be ''
+        }
+
+        It 'flags a file that has only a header row' {
+            Write-Csv $case @('PlayerNumber;Session;Flag;Score')
+            Run-Guardian $case (Join-Path $TestDrive 'header-only.txt') | Should -Be 2
+            Read-Csv (Join-Path $TestDrive 'header-only.txt') | Should -Match 'The file contains no data rows'
+        }
+
         It 'flags rows whose field count differs from the rest' {
             Write-Csv $case @((New-Row '5' '1'), (New-Row '5' '1'), (New-Row '5' '1' 20))
             Run-Guardian $case (Join-Path $TestDrive 'f.txt') | Should -Be 2

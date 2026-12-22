@@ -7,6 +7,7 @@
 - The excluded-rows file is timestamped (`<name>.skipped-<timestamp>.csv`), so a file from an earlier run is never mistaken for the current one.
 - `-InPlace` refuses to replace the source if it changed after it was read, so rows SIUS added meanwhile are not lost; excluded rows are saved before the source is replaced; a locked file gives a clear message.
 - A first row with a non-numeric shooter number is only treated as a header when its third field is not `0/1/True/False`; before, a data row with an empty shooter number was silently skipped as a header.
+- A file with no data rows (empty, or only a header) now gives a warning and exit code 2 instead of reporting success.
 - In copy mode, a source that changed while it was being read gives a warning.
 - Fixed: replacing an existing file failed (`File.Replace` got an empty string instead of null), which broke `-InPlace` and every repeated run on the same file.
 - Tests start each case from an empty TestDrive (Pester only cleans it per Context, so earlier tests leaked files into later ones).

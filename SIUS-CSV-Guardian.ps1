@@ -307,6 +307,9 @@ if ($playerZeroRows.Count) {
         $warnings.Add("Shooter number 0 (field $($playerIndex+1)) was found. These rows remain in the output and DGI is likely to answer HTTP 500. Re-run with -ExcludePlayerZero to set them aside. They are never reassigned to another shooter.")
     }
 }
+# An export with no data rows most likely means the export went wrong, not that there is nothing to do.
+$dataRows = $inspected - $(if ($headerRow -ge 0) { 1 } else { 0 })
+if ($dataRows -le 0) { $warnings.Add('The file contains no data rows. Check the SIUS export before uploading anything.') }
 if ($invalidRows.Count) { $warnings.Add('Some rows could not be safely parsed or have an unexpected field count and were left unchanged.') }
 if ($badValueRows.Count) { $warnings.Add('Some rows have a third field that SPConnector cannot parse as Boolean. They were left unchanged.') }
 
@@ -369,5 +372,5 @@ if (-not $NoGui) {
     $icon = if ($warnings.Count) { [Windows.Forms.MessageBoxIcon]::Warning } else { [Windows.Forms.MessageBoxIcon]::Information }
     [void][Windows.Forms.MessageBox]::Show(($report -join [Environment]::NewLine),'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,$icon)
 }
-$unresolved = ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
+$unresolved = ($dataRows -le 0) -or ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
 if ($unresolved) { exit 2 }

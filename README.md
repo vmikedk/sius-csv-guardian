@@ -28,6 +28,7 @@ An upload containing a result group with shooter number 0 made DGI answer HTTP 5
 - A third field that is not `0/1/True/False` is reported with row and field number and left unchanged.
 - Rows with the wrong field count are reported and left unchanged, because their fields may be shifted.
 - Unparseable rows are reported and left unchanged. The remaining rows are still processed.
+- A file with no data rows (empty, or only a header) is reported and gives exit code 2, since it most likely means the export went wrong.
 
 ## Windows use
 
@@ -43,7 +44,7 @@ An upload containing a result group with shooter number 0 made DGI answer HTTP 5
 PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File .\SIUS-CSV-Guardian.ps1 -Path "C:\SIUS\SiusData\Data\20261114.csv" -DryRun -NoGui
 ```
 
-Remove `-DryRun` to write the copy. Options: `-OutputDir`, `-LogDir`, `-ReportPath`, `-InPlace`, `-PlayerColumn`, `-ExpectedFields`, `-ExcludePlayerZero`. Exit codes: `0` = no unresolved rows; `2` = unresolved shooter 0 rows (not excluded), malformed/short/wrong-length rows or an unexpected third-field value; other nonzero = error.
+Remove `-DryRun` to write the copy. Options: `-OutputDir`, `-LogDir`, `-ReportPath`, `-InPlace`, `-PlayerColumn`, `-ExpectedFields`, `-ExcludePlayerZero`. Exit codes: `0` = no unresolved rows; `2` = unresolved shooter 0 rows (not excluded), malformed/short/wrong-length rows, an unexpected third-field value, or no data rows at all; other nonzero = error.
 
 ## Compatibility and assumptions
 

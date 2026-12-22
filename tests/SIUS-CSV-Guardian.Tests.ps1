@@ -166,6 +166,85 @@ Describe 'SIUS CSV Guardian' {
         }
     }
 
+    Context '-ResultPath (read by the GUI)' {
+        It 'writes the outcome, the problem rows and the file paths as JSON' {
+            Write-Csv $case @((New-Row '5' '0'), (New-Row '0' '1'), (New-Row '5' 'X'))
+            $json = Join-Path $TestDrive 'result.json'
+            Run-Guardian $case (Join-Path $TestDrive 'rp.txt') @('-ResultPath', ('"{0}"' -f $json)) | Should -Be 2
+            $result = Get-Content $json -Raw | ConvertFrom-Json
+            $result.status | Should -Be 'attention'
+            $result.replacements | Should -Be 2
+            $result.outputPath | Should -Be (Join-Path $upload 'input.csv')
+            $result.reportPath | Should -Be (Join-Path $TestDrive 'rp.txt')
+            @($result.problems | ForEach-Object row) | Should -Be @(2, 3)
+            $result.problems[1].field | Should -Be 'field 3'
+            $result.problems[1].message | Should -Match "unexpected value 'X'"
+        }
+
+        It 'says ok and names the skipped file when shooter-0 rows are set aside' {
+            Write-Csv $case @((New-Row '5' '0'), (New-Row '0' '1'))
+            $json = Join-Path $TestDrive 'result.json'
+            Run-Guardian $case '' @('-ExcludePlayerZero', '-ResultPath', ('"{0}"' -f $json)) | Should -Be 0
+            $result = Get-Content $json -Raw | ConvertFrom-Json
+            $result.status | Should -Be 'warning'
+            Test-Path $result.skippedPath | Should -BeTrue
+            $result.problems[0].message | Should -Match 'set aside'
+        }
+
+        It 'has no output file during a dry run' {
+            Write-Csv $case @((New-Row '5' '0'))
+            $json = Join-Path $TestDrive 'result.json'
+            Run-Guardian $case '' @('-DryRun', '-ResultPath', ('"{0}"' -f $json)) | Should -Be 0
+            $result = Get-Content $json -Raw | ConvertFrom-Json
+            $result.status | Should -Be 'ok'
+            $result.dryRun | Should -BeTrue
+            $result.outputPath | Should -BeNullOrEmpty
+        }
+
+        It 'writes status error with the reason when the run stops' {
+            $json = Join-Path $TestDrive 'result.json'
+            Run-Guardian (Join-Path $TestDrive 'missing.csv') '' @('-ResultPath', ('"{0}"' -f $json)) | Should -Not -Be 0
+            $result = Get-Content $json -Raw | ConvertFrom-Json
+            $result.status | Should -Be 'error'
+            $result.message | Should -Match 'missing.csv'
+        }
+    }
+
+    Context 'GUI window (Windows only)' {
+        BeforeAll {
+            $guiPath = Join-Path $PSScriptRoot '..\SIUS-CSV-Guardian-GUI.ps1'
+            function Get-GuiState([string[]]$GuiArgs) {
+                $output = & $shell -NoProfile -File $guiPath -SelfTest @GuiArgs
+                return ($output -join "`n") | ConvertFrom-Json
+            }
+        }
+
+        It 'starts with Check and Repair disabled when no file is chosen' -Skip:($env:OS -ne 'Windows_NT') {
+            $state = Get-GuiState @()
+            $state.checkEnabled | Should -BeFalse
+            $state.repairEnabled | Should -BeFalse
+            $state.title | Should -Match 'SIUS CSV Guardian \d'
+        }
+
+        It 'checks a file without writing it and lists the problem rows' -Skip:($env:OS -ne 'Windows_NT') {
+            Write-Csv $case @((New-Row '5' '0'), (New-Row '5' 'X'))
+            $state = Get-GuiState @('-Path', $case)
+            $state.status | Should -Match '1 row\(s\) need attention'
+            $state.status | Should -Match 'Check only, nothing was written'
+            @($state.rows) -join "`n" | Should -Match "2 \| field 3 \| unexpected value 'X'"
+            $state.repairEnabled | Should -BeTrue
+            $state.reportEnabled | Should -BeTrue
+            Test-Path $upload | Should -BeFalse
+        }
+
+        It 'reports a clean file as ready and ticks the shooter-0 option when asked' -Skip:($env:OS -ne 'Windows_NT') {
+            Write-Csv $case @((New-Row '5' '0'))
+            $state = Get-GuiState @('-Path', $case, '-ExcludePlayerZero')
+            $state.excludeChecked | Should -BeTrue
+            $state.status | Should -Match 'No problems found'
+        }
+    }
+
     Context 'header detection' {
         It 'treats a first row with a non-numeric shooter number but a 0/1 third field as data' {
             Write-Csv $case @((New-Row '' '1'), (New-Row '5' '0'))

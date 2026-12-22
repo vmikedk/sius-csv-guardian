@@ -12,6 +12,8 @@ param(
     # Folder for the report and the excluded shooter-0 rows. Default: a "Guardian" folder next to the
     # source file. Kept apart from the Upload folder so that only the repaired copy is there.
     [string]$LogDir,
+    # Also write the result as JSON to this file (used by SIUS-CSV-Guardian-GUI.ps1).
+    [string]$ResultPath,
     # 1-based column holding the shooter number when the file has no PlayerNumber header.
     [ValidateRange(1,1000)]
     [int]$PlayerColumn = 1,
@@ -26,7 +28,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 # Keep in step with the VERSION file (a test checks this).
-$GuardianVersion = '4.0.0'
+$GuardianVersion = '4.1.0'
 
 # Double-clicked users see no console error, so show any error that stops the script in a dialog too.
 # 'break' then lets the error end the script as before, with a nonzero exit code.
@@ -36,6 +38,13 @@ trap {
             Add-Type -AssemblyName System.Windows.Forms
             $text = "SIUS CSV Guardian $GuardianVersion stopped with an error:`r`n`r`n$($_.Exception.Message)`r`n`r`nDo not upload anything from this run. Fix the problem and run again."
             [void][Windows.Forms.MessageBox]::Show($text,'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)
+        } catch { }
+    }
+    # Tell a program that reads -ResultPath (the GUI) why the run stopped.
+    if ($ResultPath) {
+        try {
+            $errorResult = [pscustomobject]@{ version = $GuardianVersion; status = 'error'; message = $_.Exception.Message }
+            [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultPath), ($errorResult | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
         } catch { }
     }
     break
@@ -223,7 +232,11 @@ $lines = $lineList.ToArray()
 $endings = $endingList.ToArray()
 
 $warnings = New-Object System.Collections.Generic.List[string]
-$issues = New-Object System.Collections.Generic.List[string]
+# Each issue keeps its row and message apart (for -ResultPath) and its report line ($_.Text).
+$issues = New-Object System.Collections.Generic.List[object]
+function Add-Issue([int]$Row, [string]$Message, [string]$Where = '') {
+    $issues.Add([pscustomobject]@{ Row = $Row; Field = $Where; Message = $Message; Text = "row $Row$(if ($Where) { " $Where" }): $Message" })
+}
 $invalidRows = New-Object System.Collections.Generic.List[int]
 $badValueRows = New-Object System.Collections.Generic.List[int]
 $playerZeroRows = New-Object System.Collections.Generic.List[int]
@@ -293,19 +306,19 @@ for ($row=0; $row -lt $lines.Count; $row++) {
     if ([string]::IsNullOrWhiteSpace($original)) { $outLines.Add($original + $endings[$row]); continue }
     $inspected++
     if ($parseErrors.ContainsKey($row)) {
-        $invalidRows.Add($number); $issues.Add("row ${number}: $($parseErrors[$row])")
+        $invalidRows.Add($number); Add-Issue $number $parseErrors[$row]
         $outLines.Add($original + $endings[$row]); continue
     }
     if ($row -eq $headerRow) { $outLines.Add($original + $endings[$row]); continue }
 
     $fields = $parsed[$row]
     if ($fields.Count -lt 3) {
-        $invalidRows.Add($number); $issues.Add("row ${number}: only $($fields.Count) field(s), field 3 is missing")
+        $invalidRows.Add($number); Add-Issue $number "only $($fields.Count) field(s), field 3 is missing"
         $outLines.Add($original + $endings[$row]); continue
     }
     if ($expected -gt 0 -and $fields.Count -ne $expected) {
         # Fields may be shifted in a row of the wrong length, so field 3 is not trusted: leave the row as it is.
-        $invalidRows.Add($number); $issues.Add("row ${number}: $($fields.Count) fields, expected $expected")
+        $invalidRows.Add($number); Add-Issue $number "$($fields.Count) fields, expected $expected"
         $outLines.Add($original + $endings[$row]); continue
     }
 
@@ -318,7 +331,7 @@ for ($row=0; $row -lt $lines.Count; $row++) {
         $line = Replace-Field $line $fields[2] $replacement
         $converted = $true
     } elseif ($third -ine 'true' -and $third -ine 'false') {
-        $badValueRows.Add($number); $issues.Add("row ${number} field 3: unexpected value '$third' (expected 0, 1, True or False)")
+        $badValueRows.Add($number); Add-Issue $number "unexpected value '$third' (expected 0, 1, True or False)" 'field 3'
     }
 
     if ($fields.Count -gt $playerIndex -and (Get-UnquotedValue $fields[$playerIndex].Raw).Trim() -match '^0+$') {
@@ -364,7 +377,7 @@ $report.AddRange([string[]]@(
     'Session handling: no rows were merged, deduplicated, reordered, or assigned to another shooter.',
     "Warnings: $(if($warnings.Count){$warnings -join ' | '}else{'none'})"
 ))
-if ($issues.Count) { $report.Add('Details:'); foreach ($item in $issues) { $report.Add("  - $item") } }
+if ($issues.Count) { $report.Add('Details:'); foreach ($item in $issues) { $report.Add("  - $($item.Text)") } }
 
 if (-not $DryRun) {
     # Saved first, so the excluded rows exist somewhere before they disappear from the output.
@@ -399,10 +412,40 @@ if (-not (Test-Path -LiteralPath $reportFolder)) { [void](New-Item -ItemType Dir
 $report | ForEach-Object { Write-Host $_ }
 Write-Host "Report: $ReportPath"
 
+$unresolved = ($dataRows -le 0) -or ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
+
+if ($ResultPath) {
+    # The same facts as the report, for a program to read: the GUI shows these instead of parsing text.
+    $problems = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $issues) { $problems.Add([pscustomobject]@{ row = $item.Row; field = $item.Field; message = $item.Message }) }
+    $zeroMessage = if ($ExcludePlayerZero) { 'shooter number 0: set aside, not in the copy' } else { 'shooter number 0: still in the copy, DGI is likely to answer HTTP 500' }
+    foreach ($zeroRow in $playerZeroRows) { $problems.Add([pscustomobject]@{ row = $zeroRow; field = "field $($playerIndex+1)"; message = $zeroMessage }) }
+    $result = [pscustomobject]@{
+        version            = $GuardianVersion
+        status             = $(if ($unresolved) { 'attention' } elseif ($warnings.Count) { 'warning' } else { 'ok' })
+        dryRun             = [bool]$DryRun
+        inPlace            = [bool]$InPlace
+        sourcePath         = $Path
+        outputPath         = $(if ($DryRun) { $null } else { $outputPath })
+        outputFolder       = $outputFolder
+        reportPath         = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
+        skippedPath        = $(if (-not $DryRun -and $skippedLines.Count) { $skippedPath } else { $null })
+        rowsInspected      = $inspected
+        dataRows           = $dataRows
+        replacements       = $changed
+        headerRow          = $(if ($headerRow -ge 0) { $headerRow + 1 } else { $null })
+        playerZeroRows     = @($playerZeroRows.ToArray())
+        playerZeroExcluded = [bool]$ExcludePlayerZero
+        warnings           = @($warnings.ToArray())
+        problems           = @($problems.ToArray() | Sort-Object row)
+    }
+    $resultFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultPath)
+    [IO.File]::WriteAllText($resultFull, ($result | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+}
+
 if (-not $NoGui) {
     Add-Type -AssemblyName System.Windows.Forms
     $icon = if ($warnings.Count) { [Windows.Forms.MessageBoxIcon]::Warning } else { [Windows.Forms.MessageBoxIcon]::Information }
     [void][Windows.Forms.MessageBox]::Show(($report -join [Environment]::NewLine),'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,$icon)
 }
-$unresolved = ($dataRows -le 0) -or ($invalidRows.Count -gt 0) -or ($badValueRows.Count -gt 0) -or (($playerZeroRows.Count -gt 0) -and -not $ExcludePlayerZero)
 if ($unresolved) { exit 2 }

@@ -1,4 +1,4 @@
-# SIUS CSV Guardian 4.0
+# SIUS CSV Guardian 4.1
 
 A cautious Windows utility that prepares SIUS CSV exports for DGI SPConnector while preserving every shooting-session row.
 
@@ -34,9 +34,19 @@ An upload containing a result group with shooter number 0 made DGI answer HTTP 5
 
 1. Finish the shooting session. A file still open in SIUS is read with shared access and retried a few times; if it is still locked, close SIUS or try again.
 2. Download `SIUS-CSV-Guardian-<version>.zip` from the [Releases page](https://github.com/vmikedk/sius-csv-guardian/releases/latest) and extract it to a normal folder.
-3. Double-click `Run-SIUS-CSV-Guardian.cmd` (or the `-ExcludePlayerZero` variant) and select the CSV.
-4. Read the report (shown on screen and saved in the `Guardian` folder). If the run stops with an error, a dialog says why; do not upload anything from that run. Exit code 2 / a warning means unresolved rows need review.
-5. Upload the copy from the `Upload` folder through SPConnector, then check the result in DGI.
+3. Double-click `Run-SIUS-CSV-Guardian.cmd`. The SIUS CSV Guardian window opens. (`Run-SIUS-CSV-Guardian-ExcludePlayerZero.cmd` opens it with the shooter-0 option already ticked.)
+4. Click **Choose file...** and select the CSV. The window remembers the folder for next time.
+5. Optionally tick **Set aside rows with shooter number 0**.
+6. Click **Check (changes nothing)** to see what would happen, or **Repair and make upload copy**.
+7. Read the coloured status line and the list below it:
+   - **Green:** ready to upload.
+   - **Amber:** read the listed rows and notes first.
+   - **Red:** the run stopped with an error; do not upload anything from that run.
+
+   **Open report** shows the full report, saved in the `Guardian` folder.
+8. Click **Show upload copy** to open the `Upload` folder with the file selected. Upload that file through SPConnector, then check the result in DGI.
+
+The window only shows results: every check and repair is done by `SIUS-CSV-Guardian.ps1`, the same script used for unattended runs below.
 
 ## Dry run and unattended use
 
@@ -44,7 +54,7 @@ An upload containing a result group with shooter number 0 made DGI answer HTTP 5
 PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File .\SIUS-CSV-Guardian.ps1 -Path "C:\SIUS\SiusData\Data\20261114.csv" -DryRun -NoGui
 ```
 
-Remove `-DryRun` to write the copy. Options: `-OutputDir`, `-LogDir`, `-ReportPath`, `-InPlace`, `-PlayerColumn`, `-ExpectedFields`, `-ExcludePlayerZero`. Exit codes: `0` = no unresolved rows; `2` = unresolved shooter 0 rows (not excluded), malformed/short/wrong-length rows, an unexpected third-field value, or no data rows at all; other nonzero = error.
+Remove `-DryRun` to write the copy. Without `-NoGui`, a file picker and a result dialog are shown instead of the window. Options: `-OutputDir`, `-LogDir`, `-ReportPath`, `-ResultPath` (the result as JSON, used by the window), `-InPlace`, `-PlayerColumn`, `-ExpectedFields`, `-ExcludePlayerZero`. Exit codes: `0` = no unresolved rows; `2` = unresolved shooter 0 rows (not excluded), malformed/short/wrong-length rows, an unexpected third-field value, or no data rows at all; other nonzero = error.
 
 ## Compatibility and assumptions
 

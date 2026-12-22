@@ -36,6 +36,14 @@ Describe 'SIUS CSV Guardian' {
         $guardian = Join-Path $TestDrive 'Guardian'
     }
 
+    It 'reports the same version as the VERSION file' {
+        $version = (Get-Content (Join-Path $PSScriptRoot '..\VERSION') -Raw).Trim()
+        (Get-Content $scriptPath -Raw) | Should -Match ([regex]::Escape("`$GuardianVersion = '$version'"))
+        Write-Csv $case @((New-Row '5' '1'))
+        Run-Guardian $case (Join-Path $TestDrive 'ver.txt') | Should -Be 0
+        Read-Csv (Join-Path $TestDrive 'ver.txt') | Should -Match ([regex]::Escape("SIUS CSV Guardian $version report"))
+    }
+
     Context 'default mode (repaired copy)' {
         It 'writes a repaired copy and leaves the source untouched' {
             $rows = @((New-Row '5' '0'), (New-Row '5' '1'))
@@ -231,6 +239,41 @@ Describe 'SIUS CSV Guardian' {
             $out = [IO.File]::ReadAllBytes((Join-Path $upload 'input.csv'))
             $out[0..2] | Should -Be @(0xEF,0xBB,0xBF)
             $utf8.GetString($out, 3, $out.Length - 3) | Should -Be "5;A;False;1`n5;B;True;2`n"
+        }
+
+        It 'keeps mixed line endings exactly as they were' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r`n5;B;1;2`n5;C;0;3`r`n", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'mix.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly "5;A;False;1`r`n5;B;True;2`n5;C;False;3`r`n"
+        }
+
+        It 'keeps CR-only line endings' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r5;B;1;2", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'cr.txt') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly "5;A;False;1`r5;B;True;2"
+        }
+
+        It 'does not add a final line ending when the excluded last row had none' {
+            [IO.File]::WriteAllText($case, "5;A;0;1`r`n0;B;1;2", $utf8)
+            Run-Guardian $case (Join-Path $TestDrive 'last.txt') @('-ExcludePlayerZero') | Should -Be 0
+            Read-Csv (Join-Path $upload 'input.csv') | Should -BeExactly '5;A;False;1'
+        }
+
+        It 'preserves UTF-16 LE with BOM' {
+            $unicode = [Text.Encoding]::Unicode
+            [IO.File]::WriteAllBytes($case, ([byte[]](0xFF,0xFE) + $unicode.GetBytes("5;Bj" + [char]0xF8 + "rn;0;1`r`n")))
+            Run-Guardian $case (Join-Path $TestDrive 'u16.txt') | Should -Be 0
+            $out = [IO.File]::ReadAllBytes((Join-Path $upload 'input.csv'))
+            $out[0..1] | Should -Be @(0xFF,0xFE)
+            $unicode.GetString($out, 2, $out.Length - 2) | Should -BeExactly ("5;Bj" + [char]0xF8 + "rn;False;1`r`n")
+        }
+
+        It 'warns when the selected file is already in an Upload folder' {
+            New-Item -ItemType Directory -Path $upload | Out-Null
+            $copy = Join-Path $upload 'input.csv'
+            Write-Csv $copy @((New-Row '5' '1'))
+            Run-Guardian $copy (Join-Path $TestDrive 'again.txt') | Should -Be 0
+            Read-Csv (Join-Path $TestDrive 'again.txt') | Should -Match "already in an 'Upload' folder"
         }
 
         It 'reads a file that another process still has open for writing' {

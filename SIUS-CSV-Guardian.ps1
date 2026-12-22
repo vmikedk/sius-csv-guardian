@@ -25,6 +25,21 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# Keep in step with the VERSION file (a test checks this).
+$GuardianVersion = '4.0.0'
+
+# Double-clicked users see no console error, so show any error that stops the script in a dialog too.
+# 'break' then lets the error end the script as before, with a nonzero exit code.
+trap {
+    if (-not $NoGui) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $text = "SIUS CSV Guardian $GuardianVersion stopped with an error:`r`n`r`n$($_.Exception.Message)`r`n`r`nDo not upload anything from this run. Fix the problem and run again."
+            [void][Windows.Forms.MessageBox]::Show($text,'SIUS CSV Guardian',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)
+        } catch { }
+    }
+    break
+}
 
 function Get-CsvFields {
     param([string]$Line)
@@ -191,9 +206,21 @@ if ($sourceChangedWhileReading -and $InPlace -and -not $DryRun) {
     throw "'$Path' changed while it was being read (SIUS may still be writing to it). Nothing was written. Finish the session in SIUS and run again."
 }
 $newline = if ($source.Text.Contains("`r`n")) { "`r`n" } elseif ($source.Text.Contains("`n")) { "`n" } else { [Environment]::NewLine }
-$hadFinalNewline = $source.Text.EndsWith("`n") -or $source.Text.EndsWith("`r")
-$lines = @($source.Text -split "`r`n|`n|`r")
-if ($hadFinalNewline -and $lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines[0..($lines.Count-2)]) }
+# Each row keeps its own line ending, so a file with mixed endings comes out exactly as it went in.
+# The capture group makes Split return the endings too: line, ending, line, ending, ..., last line.
+$parts = [regex]::Split($source.Text, "(`r`n|`n|`r)")
+$lineList = New-Object System.Collections.Generic.List[string]
+$endingList = New-Object System.Collections.Generic.List[string]
+for ($i = 0; $i -lt $parts.Length; $i += 2) {
+    $lineList.Add($parts[$i])
+    $endingList.Add($(if ($i + 1 -lt $parts.Length) { $parts[$i + 1] } else { '' }))
+}
+# A final line ending leaves an empty last piece that is not a row.
+if ($lineList.Count -gt 1 -and $lineList[$lineList.Count-1] -eq '') {
+    $lineList.RemoveAt($lineList.Count-1); $endingList.RemoveAt($endingList.Count-1)
+}
+$lines = $lineList.ToArray()
+$endings = $endingList.ToArray()
 
 $warnings = New-Object System.Collections.Generic.List[string]
 $issues = New-Object System.Collections.Generic.List[string]
@@ -204,6 +231,9 @@ $outLines = New-Object System.Collections.Generic.List[string]
 $skippedLines = New-Object System.Collections.Generic.List[string]
 $changed = 0; $inspected = 0
 if ($source.Note) { $warnings.Add($source.Note) }
+if (-not $InPlace -and -not $PSBoundParameters.ContainsKey('OutputDir') -and [IO.Path]::GetFileName($sourceDir) -ieq 'Upload') {
+    $warnings.Add("The selected file is already in an 'Upload' folder, so it is probably a repaired copy. Select the original SIUS file instead; the copy is written to '$outputFolder'.")
+}
 if ($sourceChangedWhileReading) { $warnings.Add('The source file changed while it was being read (SIUS may still be writing to it). The repaired copy may be missing the newest rows; run again once the session is finished.') }
 
 # Pass 1: parse every row once.
@@ -260,23 +290,23 @@ if ($expected -le 0 -and $counts.Count -gt 0) {
 for ($row=0; $row -lt $lines.Count; $row++) {
     $original = $lines[$row]
     $number = $row + 1
-    if ([string]::IsNullOrWhiteSpace($original)) { $outLines.Add($original); continue }
+    if ([string]::IsNullOrWhiteSpace($original)) { $outLines.Add($original + $endings[$row]); continue }
     $inspected++
     if ($parseErrors.ContainsKey($row)) {
         $invalidRows.Add($number); $issues.Add("row ${number}: $($parseErrors[$row])")
-        $outLines.Add($original); continue
+        $outLines.Add($original + $endings[$row]); continue
     }
-    if ($row -eq $headerRow) { $outLines.Add($original); continue }
+    if ($row -eq $headerRow) { $outLines.Add($original + $endings[$row]); continue }
 
     $fields = $parsed[$row]
     if ($fields.Count -lt 3) {
         $invalidRows.Add($number); $issues.Add("row ${number}: only $($fields.Count) field(s), field 3 is missing")
-        $outLines.Add($original); continue
+        $outLines.Add($original + $endings[$row]); continue
     }
     if ($expected -gt 0 -and $fields.Count -ne $expected) {
         # Fields may be shifted in a row of the wrong length, so field 3 is not trusted: leave the row as it is.
         $invalidRows.Add($number); $issues.Add("row ${number}: $($fields.Count) fields, expected $expected")
-        $outLines.Add($original); continue
+        $outLines.Add($original + $endings[$row]); continue
     }
 
     $line = $original
@@ -296,7 +326,7 @@ for ($row=0; $row -lt $lines.Count; $row++) {
         if ($ExcludePlayerZero) { $skippedLines.Add($original); continue }
     }
 
-    $outLines.Add($line)
+    $outLines.Add($line + $endings[$row])
     if ($converted) { $changed++ }
 }
 
@@ -313,14 +343,16 @@ if ($dataRows -le 0) { $warnings.Add('The file contains no data rows. Check the 
 if ($invalidRows.Count) { $warnings.Add('Some rows could not be safely parsed or have an unexpected field count and were left unchanged.') }
 if ($badValueRows.Count) { $warnings.Add('Some rows have a third field that SPConnector cannot parse as Boolean. They were left unchanged.') }
 
-$resultText = [string]::Join($newline,$outLines.ToArray()) + $(if ($hadFinalNewline) { $newline } else { '' })
+$resultText = [string]::Concat($outLines.ToArray())
+# If the source had no final line ending and its last row was excluded, do not end the output with one.
+if ($endings.Length -gt 0 -and $endings[$endings.Length-1] -eq '') { $resultText = $resultText -replace '(\r\n|\n|\r)$', '' }
 $backup = "$Path.backup-$stamp"
 if (-not $ReportPath) { $ReportPath = Join-Path $logFolder "$baseName.report-$stamp.txt" }
 $mode = if ($DryRun) { 'DRY RUN - nothing written except this report' } elseif ($InPlace) { 'REPAIR IN PLACE' } else { 'REPAIR TO COPY' }
 $headerText = if ($headerRow -ge 0) { "row $($headerRow+1)" } else { 'none' }
 $report = New-Object System.Collections.Generic.List[string]
 $report.AddRange([string[]]@(
-    'SIUS CSV Guardian report', "Mode: $mode", "Source file: $Path",
+    "SIUS CSV Guardian $GuardianVersion report", "Mode: $mode", "Source file: $Path",
     "Output file: $(if ($DryRun) { '(dry run)' } else { $outputPath })",
     "Rows inspected: $inspected", "Header row: $headerText",
     "Shooter number field: $($playerIndex+1)", "Expected fields per row: $(if ($expected -gt 0) { $expected } else { 'unknown' })",

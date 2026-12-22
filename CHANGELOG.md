@@ -1,6 +1,15 @@
 # Changelog
 
-## 3.1.0
+## 4.0.0
+
+Breaking changes: the report and excluded rows move to a `Guardian` folder, the excluded-rows file is renamed, and a file with no data rows now gives exit code 2.
+
+- An error that stops the run is shown in a dialog when the tool is double-clicked, not only in the console.
+- The report names the Guardian version that made it.
+- Line endings are kept row by row, so a file with mixed endings is no longer normalised.
+- A warning when the selected file is already in an `Upload` folder (probably a repaired copy).
+- Fixed a test helper that read no exit code on Windows PowerShell 5.1.
+- A release workflow builds the ZIP for each version tag.
 
 - Rows with the wrong field count are now really left unchanged (3.0.0 still converted their third field while the report said they were unchanged).
 - The report and excluded shooter-0 rows are written to a `Guardian` folder (`-LogDir`) instead of the `Upload` folder, so only the repaired copy is there to upload.

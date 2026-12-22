@@ -1,4 +1,4 @@
-# SIUS CSV Guardian 3.1
+# SIUS CSV Guardian 4.0
 
 A cautious Windows utility that prepares SIUS CSV exports for DGI SPConnector while preserving every shooting-session row.
 
@@ -33,9 +33,9 @@ An upload containing a result group with shooter number 0 made DGI answer HTTP 5
 ## Windows use
 
 1. Finish the shooting session. A file still open in SIUS is read with shared access and retried a few times; if it is still locked, close SIUS or try again.
-2. Extract the ZIP to a normal folder.
+2. Download `SIUS-CSV-Guardian-<version>.zip` from the [Releases page](https://github.com/vmikedk/sius-csv-guardian/releases/latest) and extract it to a normal folder.
 3. Double-click `Run-SIUS-CSV-Guardian.cmd` (or the `-ExcludePlayerZero` variant) and select the CSV.
-4. Read the report (shown on screen and saved in the `Guardian` folder). Exit code 2 / a warning means unresolved rows need review.
+4. Read the report (shown on screen and saved in the `Guardian` folder). If the run stops with an error, a dialog says why; do not upload anything from that run. Exit code 2 / a warning means unresolved rows need review.
 5. Upload the copy from the `Upload` folder through SPConnector, then check the result in DGI.
 
 ## Dry run and unattended use
@@ -51,6 +51,7 @@ Remove `-DryRun` to write the copy. Options: `-OutputDir`, `-LogDir`, `-ReportPa
 - Windows PowerShell 5.1 or PowerShell 7.
 - Semicolon-delimited CSV, including correctly escaped quoted fields.
 - UTF-8, UTF-8 BOM, UTF-16 LE and UTF-16 BE are preserved. A BOM-less file that is not valid UTF-8 is handled byte for byte (for example Windows-1252), so characters such as æ, ø, å are not altered.
+- Line endings (CRLF, LF, CR, or a mix) are kept exactly as they are, row by row.
 - Embedded newlines inside quoted fields are not supported.
 
 ## Tests
